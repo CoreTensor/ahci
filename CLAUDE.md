@@ -7,7 +7,7 @@ SPDX-License-Identifier: CERN-OHL-S-2.0
 
 ## Project Overview
 
-ahci: AHCI 1.3.1 SATA host bus adapter (registers, port engines, PRDT DMA, APP RV32I policy processor) plus SATA PHY-interface, link and transport layers in rtl/sata. See README.md.
+ahci: AHCI 1.3.1 SATA host bus adapter (registers, port engines, PRDT DMA, APP RV32I policy processor) plus SATA PHY-interface, link and transport layers in rtl/sata. See README.md; architecture in DESIGN.md, planned work in ROADMAP.md.
 
 **Language constraint:** VHDL-2008 only (Verilog only for ECP5 PLL wrappers).
 

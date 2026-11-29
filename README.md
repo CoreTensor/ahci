@@ -12,6 +12,8 @@ for unmodified OS drivers, an embedded RV32I policy processor (APP) for
 command processing, scatter-gather DMA, and MSI interrupts, presented as a
 PCIe function.
 
+Design details: [DESIGN.md](DESIGN.md).
+
 ## Blocks
 
 ### AHCI HBA (`rtl/`)
