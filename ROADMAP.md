@@ -13,6 +13,7 @@ Planned work recorded in the source. Remove an item when it lands.
 - **Asynchronous PHY RX clock.** Clock the write side of the
   `sata_async_fifo` in `sata_phy_if` from the transceiver's recovered RX
   clock instead of `clk`.
-- **PI follows the port count.** Derive the PI register (and CAP.NP)
-  from `G_NUM_PORTS` instead of the fixed `AHCI_PI_VALUE` = 0xF (the
-  `ahci_regs_test` harness notes "hardcoded, fix later").
+- **PI follows the port count.** Derive the PI register from
+  `G_NUM_PORTS` instead of the fixed `AHCI_PI_VALUE` = 0xF (the
+  `ahci_regs_test` harness notes "hardcoded, fix later"); CAP.NP is
+  likewise fixed at 4 ports in `AHCI_CAP_VALUE`.

@@ -91,13 +91,15 @@ is reset by the external `rst` only.
 ### 4.1 HBA global registers (`ahci_regs_hba`)
 
 `ahci_regs_hba` is the AXI4-Lite slave. It decodes `araddr/awaddr[11:0]`.
-Addresses at or above `AHCI_PORT_BASE` (0x100) go to the port register
-instances as a 1-cycle `port_rd_en` / `port_wr_en` strobe plus
-`port_addr[9:0]`. Everything else is handled locally:
+Addresses at or above `AHCI_PORT_BASE` (0x100), including the MSI-X
+table/PBA offsets 0x800/0xC00, go to the port register instances as a
+1-cycle `port_rd_en` / `port_wr_en` strobe plus `port_addr[9:0]`; the
+instance is selected by `addr[9:7]` (see BUGS.md). Everything else is
+handled locally:
 
 | Offset | Register | Behaviour |
 |---|---|---|
-| 0x00 | CAP | Constant `AHCI_CAP_VALUE` (`ahci_regs_pkg`): S64A, SNCQ, SSNTF, SALP, SCLO, ISS=Gen1, SAM, SPM, FBSS, SSC, NCS=32 slots, EMS, NP=4 |
+| 0x00 | CAP | Constant `AHCI_CAP_VALUE` (`ahci_regs_pkg`): S64A, SNCQ, SSNTF, SALP, SCLO, ISS=Gen1, SAM, SPM, FBSS, PMD, SSC, NCS=32 slots, EMS, NP=4; PSC=0 (see BUGS.md) |
 | 0x04 | GHC | HR is a self-clearing pulse that drives `hba_reset`. IE is read/write. AE resets to 1 and can only be set |
 | 0x08 | IS | Bits 3:0 OR in each port's `is_out` (PxIS & PxIE ≠ 0) every cycle. Write 1 to clear |
 | 0x0C | PI | Constant 0xF. Not derived from `G_NUM_PORTS` |
@@ -108,7 +110,8 @@ instances as a 1-cycle `port_rd_en` / `port_wr_en` strobe plus
 | 0x28 | BOHC | Storage only (CAP2.BOH=0) |
 | 0x40-0x4C | EM buffer | Four dwords. EM_CTL.TM latches bit 17 (locate) and bit 18 (fault) of dword *i* into port *i*'s LEDs |
 
-`em_led_activity` is wired directly to each port engine's `busy` output.
+`em_led_activity` is wired directly to each port engine's `busy` output
+(APP not halted, so it is on whenever the port's command engine is enabled).
 
 ### 4.2 Port registers (`ahci_regs_port`, one per port)
 
@@ -123,12 +126,15 @@ and PxDEVSLP. Reads are registered (`rd_data_r`). Behaviour:
 - **PxCMD:** the writable fields are ST, SUD, POD, CLO, FRE, PMA, APSTE,
   ATAPI, DLAE, ALPE, ASP and ICC. CR, FR and CCS mirror hardware, and
   FBSCP is forced to 1. ICC is cleared by the APP (`icc_clear`). CLO is
-  cleared by the port FSM, which also clears TFD.BSY and TFD.DRQ.
+  cleared by the port FSM (only in RUNNING), which also clears TFD.BSY
+  and TFD.DRQ for one cycle before PxTFD is reloaded from the APP.
 - **PxFBS:** EN can be written only while ST=0. DEC is write-1 and clears
   SDE. DEV is writable. SDE and DWE are set by the APP firmware.
-- **PxTFD, PxSIG:** from the APP (`tfd_sts`, `tfd_err`, `sig_out`).
-  **PxSSTS:** DET from the port FSM, SPD = Gen1 while `link_up`, IPM from
-  the APP's `ipm_out` (Active/Not Present by link state while that is 0).
+- **PxTFD, PxSIG:** from the APP (`tfd_sts`, `tfd_err`, `sig_out`);
+  `sig_out` is never updated from its reset value 0xFFFFFFFF.
+  **PxSSTS:** DET from the port FSM, SPD = Gen1 while `link_up`, IPM
+  directly from the APP's `ipm_out` (`ipm_status_in`; the link-state
+  fallback `ssts_ipm` computed in `ahci_top` is not used).
 
 PxIS sources, assembled in `ahci_top`:
 
@@ -148,16 +154,18 @@ The port FSM implements the AHCI section 5 start/stop sequencing. Its
 states are RESET, IDLE, WAIT_CLB_FB, FIS_RX_ENABLE, LINK_BRINGUP, RUNNING,
 STOPPING and ERROR_RECOVERY.
 
-- **COMRESET:** PxSCTL.DET becoming 1 pulses `oob_start` (the PHY's
-  `phy_reset`) and enters LINK_BRINGUP; OOB completion with the link up
-  sets PxSSTS.DET=3.
+- **COMRESET:** PxSCTL.DET becoming 1 (in RESET, IDLE, WAIT_CLB_FB or
+  ERROR_RECOVERY) pulses `oob_start` (the PHY's `phy_reset`) and enters
+  LINK_BRINGUP (DET=1); OOB completion with the link up sets
+  PxSSTS.DET=3.
 - **FRE / ST:** FRE with the link up sets FR; ST enables the command
   engine (`cmd_engine_en`) and sets CR. Clearing ST enters STOPPING,
   which waits for the engine and FIS receive to go idle or for
-  `G_TIMEOUT_VAL` cycles (default 50M).
+  `G_TIMEOUT_VAL` cycles (default 50M); with FRE still 1, FIS receive
+  never goes idle, so it always waits the full timeout.
 - **Errors:** a latched error (`error_latch` in `ahci_top`, set by TFES or
-  by link, frame or FIS errors) or link loss moves the FSM to
-  ERROR_RECOVERY. It leaves that state when software clears ST or issues
+  by link, frame or FIS errors) in RUNNING, or link loss in RUNNING or
+  FIS_RX_ENABLE, moves the FSM to ERROR_RECOVERY. It leaves that state when software clears ST or issues
   a COMRESET; either action clears the latch.
 
 ## 5. In-memory structures and DMA
@@ -229,9 +237,9 @@ power management and error handling live in firmware.
 | 001 | CSRW | CSR ← rs2. Some CSRs have side effects: CI_CLEAR, SACT_CLEAR, TFD_OUT_*, PM_CONTROL, PM_DEV_RESP, IPM_OUT, FBS_ERROR, IS_IPMS, ICC_VALUE (clears PxCMD.ICC), DMEM_DMA_BASE |
 | 010 | SEND_FIS | Build a Register H2D FIS from the FIS_* CSRs and send it. With funct7[0]=1 (SEND_DATA_BUF), send DMA_BUF0..N-1 as a Data FIS instead |
 | 011 | WAIT_EVT | Stall until (event bitmap & rs1) ≠ 0, latch the match in LAST_EVT_MATCH, clear the matched sticky events |
-| 100 | DMA_CMD | AXI read at DMA_ADDR_HI:LO, length rs1. With funct7[0]=1 (DMEM_DMA), DMEM → host write of rs1 dwords |
+| 100 | DMA_CMD | AXI read at DMA_ADDR_HI:LO, length rs1[7:0] in 16-byte beats; each beat overwrites DMA_BUF0..3. With funct7[0]=1 (DMEM_DMA), DMEM → host write of rs1[4:0] dwords |
 | 101 | DMA_PRDT | Start `ahci_dma_prdt` with CTBA+0x80, count rs1, direction rs2[0], and wait for completion |
-| 110 | POST_INT | Pulse PxIS bits selected by rs1 |
+| 110 | POST_INT | Pulse the PxIS bits selected by rs1; only DHRS, PSS, DSS, SDBS, DPS and TFES are implemented |
 | 111 | HALT | Return to idle; with `run` high, execution restarts at PC 0 |
 
 - **Events (sticky):** D2H, PIO Setup, SDB, DMA Activate, CI change, ICC
@@ -263,10 +271,12 @@ power management and error handling live in firmware.
 | 0x018 | UFIS (up to 16 dwords) | Hardware raw-FIS capture |
 | 0x028+ | Scratch | Firmware (PRDBC staging) |
 
-- **CSRs:** 64 (`app_isa_pkg`). Read-only CSRs mirror hardware each cycle
-  (CI, SACT, link, events, CLB/FB, last D2H/SDB/PIO fields, PM/FBS/ICC
-  state, PRDT bytes, UFIS count); read/write CSRs hold the fetched header,
-  H2D FIS fields, DMA address and DMA_BUF0..3.
+- **CSRs:** 6-bit address space (64); 0x00-0x33 are defined
+  (`app_isa_pkg`). Read-only CSRs mirror hardware each cycle (CI, SACT,
+  link, events, CLB/FB, last D2H/SDB/PIO fields, PM/FBS/ICC state, PRDT
+  bytes, UFIS count); plain storage CSRs hold the fetched header, H2D FIS
+  fields, DMA address and DMA_BUF0..3 (written by DMA_CMD). CSRW to a
+  side-effect CSR (CI_CLEAR, PM_CONTROL, ...) does not store the value.
 
 ### 6.3 Firmware (`app_ucode_pkg`)
 
@@ -275,7 +285,8 @@ Labels are fixed word addresses (the `L_*` constants). Main paths:
 
 - **Main loop (0-31):** if CI and SACT are both zero, WAIT_EVT (CI change,
   SDB, ICC, device PM, wake, idle timeout, unknown FIS) and dispatch;
-  otherwise pick the lowest set CI bit.
+  otherwise pick the lowest set CI bit (halt if CI is 0 but SACT is
+  not).
 - **PROCESS_SLOT (32-65):** DMA-fetch the header (CLB + slot*32) and CFIS
   (CTBA) into CSRs; branch on header R (SRST), C (clear BSY), A (ATAPI);
   commands 0x60/0x61 (FPDMA QUEUED) take the NCQ path, all others the
@@ -300,8 +311,8 @@ Labels are fixed word addresses (the `L_*` constants). Main paths:
 - **Power management (260-394):** ICC=2/6 or the ALPE idle timeout (ASP
   selects Slumber) requests Partial/Slumber via PM_CONTROL unless
   PxSCTL.IPM forbids it, then waits for wake or CI change. Device PMREQs
-  are accepted or rejected per PxSCTL.IPM. PM_PORT_CHECK posts IPMS for a
-  FIS with pm_port ≠ 0 while PxCMD.PMA=0. Unknown FIS (489-501): DMA the
+  are accepted or rejected per PxSCTL.IPM. PM_PORT_CHECK (called from
+  HANDLE_SDB) posts IPMS for a FIS with pm_port ≠ 0 while PxCMD.PMA=0. Unknown FIS (489-501): DMA the
   captured UFIS to FB+0x60.
 
 ## 7. SATA layers (`rtl/sata/`)
@@ -309,13 +320,15 @@ Labels are fixed word addresses (the `L_*` constants). Main paths:
 ### 7.1 PHY interface (`sata_phy_if`)
 
 - **OOB:** COMRESET → wait COMINIT → COMWAKE → wait COMWAKE → ALIGN
-  exchange until `OOB_ALIGN_RX_MIN` ALIGNs arrive; then `phy_ready`,
+  exchange until more than `OOB_ALIGN_RX_MIN` (3) ALIGNs arrive; then
+  `phy_ready`,
   `link_up`, `oob_complete`. `phy_reset` restarts COMRESET. Timing
   generics default to sim-scale `sata_pkg` values (COMRESET 8/8/6,
   COMWAKE 4/4/6 cycles, `G_OOB_TIMEOUT` 200) and must be scaled for real
   transceivers. COMINIT/COMWAKE inputs are 2-FF synchronized.
-- **TX/RX:** an ALIGN every `G_ALIGN_INSERT_INTERVAL` (255) dwords;
-  primitives flagged with `charisk` = "0001". RX `{data, charisk}` goes
+- **TX/RX:** one ALIGN after every `G_ALIGN_INSERT_INTERVAL` (255)
+  link-layer dwords (idle SYNC fill is not counted); primitives flagged
+  with `charisk` = "0001". RX `{data, charisk}` goes
   through a 16-entry gray-pointer `sata_async_fifo` (both sides on
   `clk`), and ALIGNs are filtered before the link layer.
 
@@ -329,9 +342,10 @@ state machine (`link_state_t`) and a TX sub-state machine:
   HOLDA in both directions.
 - **CRC / scrambling / CONT:** CRC-32 (poly 0x04C11DB7, init 0x52325032),
   16-bit LFSR scrambler (init 0xFFFF). RX is delayed one dword to strip
-  the CRC dword. Repeated TX primitives become CONT + scrambled filler;
-  RX CONT is expanded.
-- **Errors and aborts:** DMAT aborts the current frame. X_RDY during an
+  the CRC dword. A TX primitive repeated more than twice becomes CONT +
+  scrambled filler; after an RX CONT the filler dwords are ignored.
+- **Errors and aborts:** DMAT aborts the current frame; R_ERR raises
+  `link_error`. X_RDY during an
   RX frame, an RX-frame timeout, a remote-HOLD timeout or a WTRM timeout
   (`G_FRAME_TIMEOUT`, `G_HOLD_TIMEOUT`, default 2^20) raise `link_error`
   and enter SYNC_ESCAPE.
@@ -349,9 +363,9 @@ unknown types are consumed and raise `fis_error`. Every non-Data FIS is
 also copied to `raw_fis_*`, which feeds the APP's UFIS capture.
 
 `sata_cmd_exec` is a standalone transport-level command FSM (H2D,
-DMA/PIO data phases, D2H wait). It is compiled in `SATA_SRCS` and tested
-by `tb_sata_cmd_exec`, but `ahci_top` does not instantiate it; the APP
-firmware does that job.
+DMA/PIO data phases, D2H wait). It is compiled in `SATA_SRCS` and has a
+testbench, `tb_sata_cmd_exec` (currently in `BROKEN_AHCI`), but
+`ahci_top` does not instantiate it; the APP firmware does that job.
 
 `sata_pkg` holds the primitive encodings, OOB constants, FIS type codes
 and sizes, ATA status bits, FIS records, and the CRC, scrambler and
@@ -388,15 +402,18 @@ execution state.
 | `G_OOB_*`, `G_ALIGN_INSERT_INTERVAL` | `sata_phy_if` | sim-scale, 255 | OOB timing, ALIGN cadence |
 | `G_FRAME_TIMEOUT` / `G_HOLD_TIMEOUT` | `sata_link_layer` | 2^20 | Link timeouts |
 
-Only `G_NUM_PORTS` and the `G_PORT_NUM` indices are set by `ahci_top`.
-Every other generic takes its default inside the HBA.
+Of these, only `G_NUM_PORTS` is set by `ahci_top` (plus the `G_PORT_NUM`
+indices); the others take their defaults inside the HBA.
 
 ## 11. Simulation and FPGA test strategy
 
-- **Unit and integration tests:** `tests/vunit/tb_*.vhd` are
-  auto-discovered. They drive individual blocks or `ahci_top` with
-  testbench-local AXI memory models and FIS-level stimulus. A testbench
-  passes when GHDL exits 0 (see `rtl-build/mk/group.mk`).
+- **Unit and integration tests:** `tests/vunit/tb_*.vhd` (51) are
+  auto-discovered by `tests/tests.mk`; `make check` runs all except those
+  in `BROKEN_AHCI` / `QUIRKS_AHCI` (`tests/skip.mk`; 16 broken). They
+  drive individual blocks or `ahci_top` with testbench-local AXI memory
+  models and FIS-level stimulus. A testbench passes when GHDL exits 0;
+  `GHDL_SIM` (`rtl-build/mk/ghdl.mk`) sets `--assert-level=error`, so a
+  `severity error` assertion fails the run.
 - **Simulation models (`sim/`, `AHCI_SIM`):** `mock_sata_phy` (OOB
   response after `G_OOB_RESPONSE_DELAY`, `G_ALIGN_COUNT` ALIGNs, 1-in-N
   error injection) and `mock_sata_device` (FIS-level IDENTIFY and
@@ -406,11 +423,14 @@ Every other generic takes its default inside the HBA.
   no SATA PHY or drive. `sata_fpga_mock` is a synthesizable device: the
   `sata_fpga_oob_resp` OOB responder, a device-side `sata_link_layer`
   instance crossed over to the host `sata_phy_if` on the same clock, and
-  a FIS responder FSM for IDENTIFY and READ/WRITE DMA EXT over
-  `G_DISK_SECTORS` sectors. The harnesses build up in steps, each driven
+  a FIS responder FSM over `G_DISK_SECTORS` (default 8) sectors: IDENTIFY
+  returns only a D2H (no data), READ DMA EXT sends Data FISes, WRITE DMA
+  EXT receives them without sending DMA Activate. The harnesses build up in steps, each driven
   by an on-chip test FSM reporting through LEDs: `sata_oob_test` (PHY
   only), `sata_fis_test` (PHY + link + transport), `ahci_regs_test`,
   `ahci_core_test` (IDENTIFY, no PRDT), `ahci_dma_test` (IDENTIFY, READ
-  DMA EXT with PRDT), `ahci_megatest` (read/write/read-back, SRST, SERR).
-  The AHCI harnesses use `ahci_top` with `G_NUM_PORTS => 1` and
-  `eth_bram_axi_slave` (common) as 4 KB of host memory.
+  DMA EXT with PRDT), `ahci_megatest` (read/write/read-back, SRST,
+  PxSERR, MSI-X write). The AHCI harnesses use `ahci_top` with
+  `G_NUM_PORTS => 1`; all but `ahci_regs_test` add `eth_bram_axi_slave`
+  (common) as 4 KB of host memory. Build one with
+  `make docker-ahci-test-ecp5 AHCI_TEST=<harness>`.
