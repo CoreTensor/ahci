@@ -20,10 +20,11 @@ records the fix.
   not a one-line fix.
 - **Origin:** g6.
 
-## 16 testbenches pass while reporting assertion errors
+## 16 testbenches fail their own assertions
 
-- **Symptom:** `make check` reports 51/51 passing, but these testbenches
-  print `(assertion error)` messages (count in parentheses): ahci_e2e (1),
+- **Symptom:** these testbenches fail `severity error` assertions (count in
+  parentheses); they are listed in `BROKEN_AHCI` (`tests/skip.mk`) and do
+  not run in `make check` until fixed: ahci_e2e (1),
   ahci_error_inject (1), ahci_fbs (1), ahci_irq (4), ahci_multiport (4),
   ahci_ncq_integration (9), ahci_ncq_pm (1), ahci_pio_data (3),
   ahci_pio_write (2), ahci_pm (1), ahci_port_engine (3), ahci_port_regs (4),
@@ -31,10 +32,10 @@ records the fix.
   Examples: "T2: NCQ H2D not sent", "Port 0 CLB readback mismatch", "IRQ not
   pending when single bit enabled", "TFD.BSY should be cleared by CLO",
   "CAP.PSC should be 1".
-- **Cause:** the testbenches assert with `severity error`; GHDL only stops
-  (and the run only fails) on `severity failure`. See rtl-build's BUGS.md
-  for the cross-repository pass criterion. Each failing assertion is either
-  an RTL bug (several match the entries below) or a wrong test.
+- **Cause:** each failing assertion is either an RTL bug (several match the
+  entries below) or a wrong test. They went unnoticed because GHDL used to
+  fail a run only on `severity failure`; rtl-build now also fails on
+  `severity error`.
 - **Origin:** g6.
 
 ## BAR0 port registers decode to the wrong port
