@@ -9,7 +9,7 @@ AHCI 1.3.1 SATA host bus adapter in VHDL-2008, with its SATA 3.0 transport,
 link and PHY-interface layers. A 4-port HBA: the standard AHCI register set
 and in-memory command structures (command list, PRDT, received-FIS area)
 for unmodified OS drivers, an embedded RV32I policy processor (APP) for
-command processing, scatter-gather DMA, and MSI interrupts, presented as a
+command processing, scatter-gather DMA, and MSI-X interrupts, presented as a
 PCIe function.
 
 Design details: [DESIGN.md](DESIGN.md).
@@ -30,7 +30,7 @@ Design details: [DESIGN.md](DESIGN.md).
 | `ahci_dma_prdt.vhd` | `ahci_dma_prdt` | PRDT scatter-gather DMA engine |
 | `ahci_data_width_cvt.vhd` | `ahci_data_width_cvt` | Bidirectional data-width converter between port engine and DMA |
 | `ahci_dmem_dma.vhd` | `ahci_dmem_dma` | Wrapper around common's `dmem_dma_engine` for received-FIS writes |
-| `ahci_irq_agg.vhd` | `ahci_irq_agg` | IS/PxIS aggregation to a single MSI |
+| `ahci_irq_agg.vhd` | `ahci_irq_agg` | IS/PxIS aggregation to a single MSI-X vector |
 | `app_core.vhd` | `app_core` | APP (AHCI policy processor): RV32I subset + AHCI extensions |
 | `app_isa_pkg.vhd`, `app_dmem_pkg.vhd`, `app_ucode_pkg.vhd` | packages | APP ISA, data-memory layout, microcode ROM |
 | `pci_ahci_pkg.vhd` | `pci_ahci_pkg` | PCIe IDs, class code, BARs for the AHCI function |
