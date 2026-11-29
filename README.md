@@ -86,11 +86,8 @@ PCIe configuration. Skip lists: `tests/skip.mk`.
   `sata_fis_test`, `ahci_regs_test`, `ahci_dma_test` and `ahci_megatest`
   pass GHDL synthesis; `ahci_megatest` uses about 57k LUT4 and 42k FF (68% /
   49% of the LFE5UM5G-85F).
-- **Known issue (inherited from g6):** `ahci_core_test` does not synthesize
-  ("multiple assignments for dma_s2m"): the harness drives `dma_s2m` fields
-  with constants while also connecting the signal to an `ahci_top` output.
-  Needs a harness redesign, not a one-line fix.
 - Not silicon-validated.
+- Known bugs: [BUGS.md](BUGS.md).
 
 ## License
 
