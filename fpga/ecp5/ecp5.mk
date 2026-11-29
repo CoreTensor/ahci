@@ -38,6 +38,7 @@ AHCI_FULL_SRCS := $(COMMON_DIR)/rtl/safe_numeric_pkg.vhd $(COMMON_DIR)/rtl/axi4_
     $(COMMON_DIR)/rtl/axi_burst_splitter.vhd $(COMMON_DIR)/rtl/dmem_dma_engine.vhd \
     $(COMMON_DIR)/rtl/dma_arbiter.vhd $(COMMON_DIR)/rtl/msix_engine.vhd \
     $(COMMON_DIR)/rtl/axil_to_regbus.vhd \
+    $(PCI_PKGS) $(PCI_RTL) $(AHCI_PCI_PKGS) \
     $(SATA_PKGS) $(SATA_SRCS) \
     $(AHCI_PKGS) $(AHCI_SRCS) \
     fpga/ecp5/sata_fpga_oob_resp.vhd fpga/ecp5/sata_fpga_mock.vhd \
