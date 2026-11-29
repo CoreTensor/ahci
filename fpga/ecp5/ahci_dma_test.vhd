@@ -122,7 +122,7 @@ architecture rtl of ahci_dma_test is
     signal mask      : std_logic_vector(31 downto 0) := (others => '1');
 
     -- DA preload state
-    signal da_idx : natural range 0 to 4095 := 0;
+    signal da_idx : natural range 0 to 8191 := 0;  -- >= 16#1000#: second preload path
 
     -- DA readback
     signal da_read_addr : std_logic_vector(11 downto 0) := (others => '0');
