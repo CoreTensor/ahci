@@ -3,79 +3,70 @@ SPDX-FileCopyrightText: 2026 CoreTensor Inc.
 SPDX-License-Identifier: CERN-OHL-S-2.0
 -->
 
-# ahci design
+# AHCI SATA host controller design
 
-Architecture of the AHCI 1.3.1 host bus adapter and its SATA transport,
-link and PHY-interface layers. Entity names match file names
-(`rtl/<entity>.vhd`, `rtl/sata/<entity>.vhd`); shared blocks named here
-(`pci_cfg_msix`, `dma_arbiter`, `dmem_dma_engine`, `msix_engine`,
-`rv32i_base_pkg`) come from the `common` submodule.
+The host publishes command headers and command tables in memory. A port
+engine interprets those structures and controls a SATA link, while a
+shared AXI4 master handles host-memory traffic. This division puts command
+policy and error handling in local firmware and keeps payload movement on
+a dedicated hardware path.
 
-## 1. Overview
-
-Top level `ahci_top` (`rtl/ahci_top.vhd`), generic `G_NUM_PORTS`
-(default 4); specs AHCI 1.3.1 and Serial ATA 3.0; one clock, `clk`.
-External interfaces:
-
-| Interface | Signals | Purpose |
-|---|---|---|
-| PCIe config | `cfg_addr[7:0]`, `cfg_wdata`, `cfg_wen`, `cfg_be`, `cfg_ren`, `cfg_rdata` | Type 0 config space (`pci_cfg_msix`) |
-| BAR0 MMIO | `s_axi_in` / `s_axi_out` (AXI4-Lite slave records) | HBA and port registers |
-| DMA | `m_axi_*` flat AXI4 master, 64-bit address, 128-bit data | Command list, command tables, PRDT data, received-FIS writes |
-| MSI-X | `msi_axi_out` / `msi_axi_in` (AXI4-Lite master records) | Interrupt message writes |
-| SATA x4 | `sataN_tx_data/charisk/valid`, `sataN_rx_*`, `sataN_oob_tx_comreset/comwake`, `sataN_oob_rx_cominit/comwake` | Dword-level transceiver (or mock) interface per port |
-| LEDs | `em_led_activity/locate/fault[3:0]` | Enclosure-management LED outputs |
-
-The SATA port list is always four wide; internal per-port arrays are
-`0 to 3`, so `G_NUM_PORTS` is 1-4 and higher ports are tied off by
-`gen_unused_ports`. The FPGA harnesses use 1.
-
-## 2. Block diagram and dataflow
-
-```
-            cfg_*                 s_axi (BAR0)
-              |                        |
-       +--------------+        +----------------+
-       | pci_cfg_msix |        | ahci_regs_hba  |  CAP GHC IS PI VS CAP2 EM BOHC
-       +--------------+        +----------------+
-        msix_enable |            port_addr/wr/rd | (decode >= 0x100)
-                    |      +---------------------+---------- x G_NUM_PORTS ---+
-                    |      | ahci_regs_port  --> ahci_port_fsm                 |
-                    |      |   CLB/FB/CI/SACT     (ST/FRE/DET -> engine_en)    |
-                    |      |        |                                          |
-                    |      |  ahci_port_engine                                 |
-                    |      |   +-- app_core (APP RV32I + firmware ROM)         |
-                    |      |   +-- ahci_dmem_dma  (DMEM -> host FIS area)      |
-                    |      |   +-- ahci_dma_prdt  (PRDT scatter-gather)        |
-                    |      |   +-- ahci_data_width_cvt (128b <-> 32b)          |
-                    |      |        | FIS records / data dwords                |
-                    |      |  sata_fis_txrx   (transport)                      |
-                    |      |  sata_link_layer (primitives, CRC, scrambling)    |
-                    |      |  sata_phy_if     (OOB, ALIGN, RX FIFO) --> sataN_* |
-                    |      +--------------------------------------------------+
-                    |        dma_cmd / dma_fis / dma_prdt (per-port, round-robin mux)
-                    |                 |
-     +---------------+       +----------------+
-     | msix_engine   |<------| ahci_irq_agg   |        +-------------+
-     | 1 vector      |       | IS&IE, GHC.IE  |        | dma_arbiter |--> m_axi_*
-     +---------------+       +----------------+        | 2 RD + 2 WR |
-         msi_axi_*                                     +-------------+
+```mermaid
+flowchart TB
+    MMIO["PCI function and BAR0"] --> REGS["HBA and port registers"]
+    REGS --> FSM["Port start and link control"]
+    REGS --> APP["Per-port policy processor"]
+    FSM --> PHY["External SATA transceiver interface"]
+    APP <--> FIS["FIS transport and SATA link"]
+    FIS <--> PHY
+    APP --> PRDT["PRDT payload DMA"]
+    APP --> RXFIS["Received FIS DMA"]
+    FIS <--> PRDT
+    APP & PRDT & RXFIS <--> DMA["Shared AXI4 DMA"]
+    DMA <--> HOST["Host memory"]
+    REGS --> IRQ["Interrupt aggregation and MSI-X"]
 ```
 
-A command flows as follows:
+## Integration boundary
 
-1. Software writes PxCI (BAR0 → `ahci_regs_hba` → `ahci_regs_port`).
-2. APP firmware sees the CI change, DMA-fetches the command header and
-   CFIS into CSRs, and sends the H2D FIS (`sata_fis_txrx` →
-   `sata_link_layer` → `sata_phy_if`).
-3. On DMA Activate or PIO Setup the APP starts `ahci_dma_prdt`, which
-   moves data between host memory (128-bit AXI) and the 32-bit SATA
-   stream through `ahci_data_width_cvt`.
-4. The final D2H or SDB FIS lands in APP data memory; firmware copies it
-   to the host received-FIS area (`ahci_dmem_dma`), writes PRDBC, clears
-   CI/SACT and posts PxIS bits. `ahci_irq_agg` feeds `msix_engine`.
+| Interface | Contract |
+| --- | --- |
+| PCI function | Type 0 configuration bus. The system provides PCIe packet/link transport and routes BAR0. |
+| BAR0 | AXI4-Lite register slave for HBA-wide and per-port state. |
+| DMA | 64-bit host addresses and 128-bit AXI4 data. Shares command, payload and received-FIS traffic across ports. |
+| Interrupts | Independent AXI4-Lite message master with one MSI-X vector. Host table programming is currently unwired. |
+| SATA | Four dword/control and OOB bundles, with `G_NUM_PORTS` selecting the number of instantiated ports. The system provides serializer, receiver and transceiver clocks. |
+| Enclosure | Per-port activity, locate and fault LED outputs. |
 
-## 3. PCIe function
+The configuration allows one to four ports. The ECP5 test harnesses use
+one port. The HBA uses a common `clk`, with PHY receive CDC discussed
+under [Clocking and reset](#clocking-and-reset).
+
+## Command lifetime and ownership
+
+1. Software programs the command-list and received-FIS bases, enables
+   FIS receive and starts the port, then writes PxCI to publish a slot.
+   The host owns command memory until publication. The port owns the
+   slot until it clears PxCI.
+2. The port firmware fetches the 32-byte command header, uses the command
+   table pointer to fetch the command FIS and sends it through the SATA
+   transport and link.
+3. For data movement the firmware starts the hardware PRDT engine on
+   the applicable protocol event. The 128-bit host DMA stream is
+   converted to 32-bit SATA dwords. Non-NCQ DMA reads and NCQ have
+   known deficiencies in this handoff.
+4. The firmware handles returned status FISes, requests the relevant
+   received-FIS writes and byte-count update, retires the slot and
+   sets interrupt status. The host normally observes completion via
+   registers and interrupt delivery. The MSI-X table wiring currently
+   prevents host interrupt delivery.
+
+This is the intended command contract. See [BUGS.md](BUGS.md) for the
+observed failures in register decode, DMA arbitration, FIS framing and
+completion, and the [firmware description](#firmware) for current
+dispatch behavior.
+
+## PCIe function
 
 `pci_cfg_msix` (common) gets literal generics in `ahci_top`: ID
 `1234:0106`, class `010601` (SATA AHCI), subsystem `1234:0002`, 4 KB BAR0
@@ -86,7 +77,7 @@ values as named constants for testbenches and integrations. Only
 and `intx_disable` gate nothing, and there is no INTx output. Config space
 is reset by the external `rst` only.
 
-## 4. Register model
+## Register model
 
 ### 4.1 HBA global registers (`ahci_regs_hba`)
 
@@ -168,7 +159,7 @@ STOPPING and ERROR_RECOVERY.
   FIS_RX_ENABLE, moves the FSM to ERROR_RECOVERY. It leaves that state when software clears ST or issues
   a COMRESET; either action clears the latch.
 
-## 5. In-memory structures and DMA
+## In-memory structures and DMA
 
 ### 5.1 Structures (`ahci_pkg`)
 
@@ -214,7 +205,7 @@ SEND_DATA_BUF) priority over the converter.
 burst splitter): it reads 128-bit rows from the APP DMEM external port at
 `dmem_dma_base` and writes up to 31 dwords to DMA_ADDR_HI:LO.
 
-## 6. APP policy processor (`app_core`)
+## APP policy processor (`app_core`)
 
 One `app_core` per port, inside `ahci_port_engine`, replaces a hardwired
 command FSM. Command dispatch, FIS construction, NCQ tag bookkeeping,
@@ -278,7 +269,7 @@ power management and error handling live in firmware.
   fields, DMA address and DMA_BUF0..3 (written by DMA_CMD). CSRW to a
   side-effect CSR (CI_CLEAR, PM_CONTROL, ...) does not store the value.
 
-### 6.3 Firmware (`app_ucode_pkg`)
+### Firmware
 
 The firmware is hand-assembled with `rv_*` / `app_*` encoder functions.
 Labels are fixed word addresses (the `L_*` constants). Main paths:
@@ -315,7 +306,7 @@ Labels are fixed word addresses (the `L_*` constants). Main paths:
   HANDLE_SDB) posts IPMS for a FIS with pm_port ≠ 0 while PxCMD.PMA=0. Unknown FIS (489-501): DMA the
   captured UFIS to FB+0x60.
 
-## 7. SATA layers (`rtl/sata/`)
+## SATA layers (`rtl/sata/`)
 
 ### 7.1 PHY interface (`sata_phy_if`)
 
@@ -371,7 +362,7 @@ testbench, `tb_sata_cmd_exec` (currently in `BROKEN_AHCI`), but
 and sizes, ATA status bits, FIS records, and the CRC, scrambler and
 FIS-packing helpers.
 
-## 8. Interrupts
+## Interrupts
 
 `ahci_irq_agg` registers (PxIS & PxIE) ≠ 0 for each port, ORs the ports
 together and gates the result with GHC.IE to produce `irq_pending`.
@@ -381,7 +372,7 @@ message writes on `msi_axi_*`) and the `irq_pending` input of
 off in `ahci_top` (a TODO notes they are to be routed from the BAR0
 decode). There is a single vector for all ports and no per-port vectors.
 
-## 9. Clocking and reset
+## Clocking and reset
 
 A single `clk` drives all logic; `sata_async_fifo` is in place for a
 future PHY recovered RX clock. `internal_rst` asserts asynchronously with
@@ -390,7 +381,7 @@ GHC.HR pulse (resetting registers, ports, link, APP and `msix_engine`, but
 not `pci_cfg_msix`). `app_core` also treats `enable` = 0 as a reset of its
 execution state.
 
-## 10. Key generics and constants
+## Key generics and constants
 
 | Name | Where | Default | Meaning |
 |---|---|---|---|
@@ -405,7 +396,7 @@ execution state.
 Of these, only `G_NUM_PORTS` is set by `ahci_top` (plus the `G_PORT_NUM`
 indices); the others take their defaults inside the HBA.
 
-## 11. Simulation and FPGA test strategy
+## Simulation and FPGA test strategy
 
 - **Unit and integration tests:** `tests/vunit/tb_*.vhd` (51) are
   auto-discovered by `tests/tests.mk`; `make check` runs all except those

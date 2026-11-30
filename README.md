@@ -3,93 +3,49 @@ SPDX-FileCopyrightText: 2026 CoreTensor Inc.
 SPDX-License-Identifier: CERN-OHL-S-2.0
 -->
 
-# ahci
+# AHCI SATA host controller
 
-AHCI 1.3.1 SATA host bus adapter in VHDL-2008, with its SATA 3.0 transport,
-link and PHY-interface layers. A 4-port HBA: the standard AHCI register set
-and in-memory command structures (command list, PRDT, received-FIS area)
-for unmodified OS drivers, an embedded RV32I policy processor (APP) for
-command processing, scatter-gather DMA, and MSI-X interrupts, presented as a
-PCIe function.
+This VHDL-2008 host bus adapter connects a PC's AHCI driver to SATA drives.
+It implements the AHCI 1.3.1 register and DMA programming model and
+provides SATA transport and link RTL. Each port has a local policy
+processor; the host-side DMA engine is shared across ports. The core is
+intended as a SATA storage option for the CoreTensor open-source PC.
 
-Design details: [DESIGN.md](DESIGN.md).
+```mermaid
+flowchart LR
+    DRV["Host driver and memory"] <--> HBA["AHCI host interface"]
+    HBA <--> PORT["Port engine and firmware"]
+    PORT <--> SATA["SATA transport and link"]
+    SATA <--> PHY["SATA transceiver"]
+```
 
-## Blocks
+| Feature | Current RTL |
+| --- | --- |
+| Host boundary | PCI Type 0 configuration, AXI4-Lite MMIO, 128-bit AXI4 DMA and a separate MSI-X message port. Integration supplies PCIe transport and PHY logic. |
+| Port engines | One to four RTL ports with a local RV32I-subset policy core per port. Capability and implemented-port registers are currently fixed for four. |
+| Data movement | Reads AHCI command structures and uses the physical region descriptor table (PRDT) for scatter/gather payload DMA. FIS receive delivery uses a separate DMA client. |
+| SATA boundary | Dword data/control, out-of-band handshake and link bring-up logic, with a transport framer and link CRC/scrambling. The platform supplies the serial transceiver. |
 
-### AHCI HBA (`rtl/`)
+Known issues affect MMIO port selection, interrupt delivery, non-NCQ DMA
+reads and NCQ. See [BUGS.md](BUGS.md) for current behavior and test exclusions.
 
-| File | Entity / package | Purpose |
-|---|---|---|
-| `ahci_top.vhd` | `ahci_top` | HBA top level: registers, per-port engines, APP, DMA arbiter, MSI-X |
-| `ahci_pkg.vhd` | `ahci_pkg` | AHCI 1.3.1 data structures: command header, PRDT, FIS area |
-| `ahci_regs_pkg.vhd` | `ahci_regs_pkg` | Register offsets, bitfields, masks |
-| `ahci_regs_hba.vhd` | `ahci_regs_hba` | Global HBA registers (CAP, GHC, IS, PI, VS, CAP2) |
-| `ahci_regs_port.vhd` | `ahci_regs_port` | Per-port registers (PxCLB, PxFB, PxIS, PxIE, PxCMD, PxTFD, PxSIG, ...) |
-| `ahci_port_engine.vhd` | `ahci_port_engine` | Per-port command execution coordinator |
-| `ahci_port_fsm.vhd` | `ahci_port_fsm` | Port state machine enforcing AHCI command/FIS ordering |
-| `ahci_dma_prdt.vhd` | `ahci_dma_prdt` | PRDT scatter-gather DMA engine |
-| `ahci_data_width_cvt.vhd` | `ahci_data_width_cvt` | Bidirectional data-width converter between port engine and DMA |
-| `ahci_dmem_dma.vhd` | `ahci_dmem_dma` | Wrapper around common's `dmem_dma_engine` for received-FIS writes |
-| `ahci_irq_agg.vhd` | `ahci_irq_agg` | IS/PxIS aggregation to a single MSI-X vector |
-| `app_core.vhd` | `app_core` | APP (AHCI policy processor): RV32I subset + AHCI extensions |
-| `app_isa_pkg.vhd`, `app_dmem_pkg.vhd`, `app_ucode_pkg.vhd` | packages | APP ISA, data-memory layout, microcode ROM |
-| `pci_ahci_pkg.vhd` | `pci_ahci_pkg` | PCIe IDs, class code, BARs for the AHCI function |
-
-### SATA layers (`rtl/sata/`)
-
-| File | Entity / package | Purpose |
-|---|---|---|
-| `sata_pkg.vhd` | `sata_pkg` | SATA 3.0 constants, FIS types, helpers |
-| `sata_phy_if.vhd` | `sata_phy_if` | PHY wrapper with a dword-level interface to the link layer |
-| `sata_link_layer.vhd` | `sata_link_layer` | Primitives, flow control, CRC, scrambling |
-| `sata_fis_txrx.vhd` | `sata_fis_txrx` | FIS encoder/decoder (transport layer) |
-| `sata_cmd_exec.vhd` | `sata_cmd_exec` | Transport-layer command execution FSM |
-| `sata_async_fifo.vhd` | `sata_async_fifo` | Async FIFO for PHY RX clock-domain crossing |
-
-### Simulation and FPGA
-
-| File | Purpose |
-|---|---|
-| `sim/mock_sata_phy.vhd`, `sim/mock_sata_device.vhd` | Simulation SATA PHY and device models (compiled with the tests) |
-| `fpga/ecp5/sata_fpga_oob_resp.vhd`, `sata_fpga_mock.vhd` | Synthesizable OOB responder and SATA device mock for FPGA tests without a drive |
-| `fpga/ecp5/sata_*_test.vhd`, `ahci_*_test.vhd`, `ahci_megatest.vhd` | Progressive ECP5 harnesses: OOB/link-up, FIS round trip, registers, AHCI+link, DMA, full integration |
-
-`sources.mk` exports `SATA_PKGS`, `SATA_SRCS`, `AHCI_PCI_PKGS`, `AHCI_PKGS`,
-`AHCI_SRCS` and `AHCI_SIM` (compile order, prefixed with `$(AHCI_DIR)`).
-Dependencies: `common` (AXI, DMA arbiter, DMEM DMA engine, MSI-X engine,
-`pci_cfg_msix`, `rv32i_base_pkg`).
-
-## Quick start
+## Build and verify
 
 ```sh
 git clone https://github.com/CoreTensor/ahci.git
 cd ahci
-make setup        # pinned rtl-build and common submodules
-make check        # lint (--warn-error) + 51 unit testbenches
-make unit-test MODULE=ahci_e2e
+make setup
+make check
+make unit-test MODULE=ahci_regs
 ```
 
-Live dependency checkouts: `make check RTL_BUILD=../rtl-build COMMON=../common`.
+The GHDL gate runs the enabled controller, SATA and firmware tests.
+[tests/skip.mk](tests/skip.mk) excludes known failing assertions. The
+progressive ECP5 harnesses use a synthesizable device model. The
+historical full harness estimate was about 57,000 LUT4 and 42,000 FF on
+LFE5UM5G-85F. The harness exercises internal logic and modeled transport.
 
-FPGA (ECP5-5G EVN, Docker): `make docker-ahci-test-ecp5 AHCI_TEST=ahci_megatest`,
-then `make program-ahci-test`.
-
-## Tests
-
-51 self-checking testbenches in `tests/vunit/`: every AHCI and SATA
-block, APP processor, multi-port, interrupt and end-to-end scenarios, and
-PCIe configuration. Skip lists: `tests/skip.mk`.
-
-## Validation status
-
-- Simulation (GHDL): 51/51 pass.
-- FPGA: progressive harnesses for the ECP5-5G EVN using a synthesizable
-  SATA device mock (no physical drive or SATA PHY). `sata_oob_test`,
-  `sata_fis_test`, `ahci_regs_test`, `ahci_dma_test` and `ahci_megatest`
-  pass GHDL synthesis; `ahci_megatest` uses about 57k LUT4 and 42k FF (68% /
-  49% of the LFE5UM5G-85F).
-- Not silicon-validated.
-- Known bugs: [BUGS.md](BUGS.md).
+See [DESIGN.md](DESIGN.md) for integration and implementation details and [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow.
 
 ## License
 
